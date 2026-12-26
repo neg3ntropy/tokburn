@@ -1,0 +1,21 @@
+# Vim and Neovim swap files
+*.swp
+*.swo
+*.swn
+[._]*.s[a-v][a-z]
+[._]*.sw[a-p]
+[._]s[a-rt-v][a-z]
+[._]s[a-gi-z]
+[._]sw[a-p]
+
+# Local data at the repository root
+/.local/
+
+# Python
+__pycache__/
+*.py[cod]
+/build/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/

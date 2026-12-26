@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Run tokburn as python3 -m tokburn does, recording every line of tokburn/ executed."""
+
+import os
+import pickle
+import runpy
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PACKAGE = os.path.join(ROOT, "tokburn") + os.sep
+COUNTS = os.path.join(ROOT, "build", "coverage", "counts")
+TOOL = sys.monitoring.COVERAGE_ID
+ran: set[tuple[str, int]] = set()
+
+
+def line(code, lineno):
+    """Record a line of tokburn/; disable once hit and ignore lines outside tokburn/."""
+    if code.co_filename.startswith(PACKAGE):
+        ran.add((code.co_filename, lineno))
+    return sys.monitoring.DISABLE
+
+
+sys.path.insert(0, ROOT)
+sys.monitoring.use_tool_id(TOOL, "traced-tokburn")
+sys.monitoring.register_callback(TOOL, sys.monitoring.events.LINE, line)
+sys.monitoring.set_events(TOOL, sys.monitoring.events.LINE)
+
+try:
+    runpy.run_module("tokburn", run_name="__main__")
+finally:
+    sys.monitoring.set_events(TOOL, 0)
+    with tempfile.NamedTemporaryFile(dir=COUNTS, delete=False) as fh:
+        pickle.dump(ran, fh)

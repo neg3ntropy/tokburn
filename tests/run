@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Run the test suite with tokburn traced, each test in its own worker process.
+
+Exits 0 only when every test passes and 100% of executable lines in tokburn/ ran
+(excluding `# pragma: no cover` lines and the blocks they open). Missed lines are
+marked with `>>>>>>` in build/coverage/*.cover.
+"""
+
+import collections
+import concurrent.futures
+import glob
+import io
+import os
+import pickle
+import shutil
+import sys
+import tempfile
+import time
+import trace
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+PACKAGE = os.path.join(ROOT, "tokburn") + os.sep
+OUT = os.path.join(ROOT, "build", "coverage")
+COUNTS = os.path.join(OUT, "counts")
+WORKERS = min(os.cpu_count() or 1, 16)
+PRAGMA = "# pragma: no cover"
+OUTCOMES = {
+    "failures": ("F", "FAIL", "failures"),
+    "errors": ("E", "ERROR", "errors"),
+    "skipped": ("s", "skipped", "skipped"),
+    "expectedFailures": ("x", "expected failure", "expected failures"),
+    "unexpectedSuccesses": ("u", "unexpected success", "unexpected successes"),
+}
+
+
+def marked(source: list[str]) -> set[int]:
+    """Line numbers excluded by `# pragma: no cover` and any block it opens."""
+    out: set[int] = set()
+    block: int | None = None
+    for n, line in enumerate(source, 1):
+        indent = len(line) - len(line.lstrip())
+        if block is not None and line.strip() and indent <= block:
+            block = None
+        if PRAGMA in line:
+            out.add(n)
+            if line.split("#", 1)[0].rstrip().endswith(":"):
+                block = indent
+        elif block is not None:
+            out.add(n)
+    return out
+
+
+def missed(cover: str, source: list[str]) -> tuple[list[int], list[int]]:
+    """Return (executable, missed) line numbers of a .cover file excluding pragmas."""
+    skip = marked(source)
+    with open(cover, encoding="utf-8") as fh:
+        marks = [(n, line[:6]) for n, line in enumerate(fh, 1) if n not in skip]
+    executable = [n for n, mark in marks if mark.strip()]
+    return executable, [n for n, mark in marks if mark == ">>>>>>"]
+
+
+def flat(suite):
+    """Flatten nested unittest suites into individual tests."""
+    for test in suite:
+        yield from flat(test) if isinstance(test, unittest.TestSuite) else (test,)
+
+
+def one(test, options: dict):
+    """Run one test in-process with sys.monitoring tracing tokburn/ lines."""
+    ran: set[tuple[str, int]] = set()
+    tool = sys.monitoring.COVERAGE_ID
+
+    def on_line(code, lineno):
+        if code.co_filename.startswith(PACKAGE):
+            ran.add((code.co_filename, lineno))
+        return sys.monitoring.DISABLE
+
+    sys.monitoring.use_tool_id(tool, "tokburn-unit")
+    sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, on_line)
+    sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+    stream = io.StringIO()
+    try:
+        result = unittest.TextTestRunner(stream, **options).run(test)
+    finally:
+        sys.monitoring.set_events(tool, 0)
+        sys.monitoring.free_tool_id(tool)
+        if ran:
+            with tempfile.NamedTemporaryFile(dir=COUNTS, delete=False) as fh:
+                pickle.dump(ran, fh)
+    counts = {name: len(getattr(result, name)) for name in OUTCOMES}
+    return result.wasSuccessful(), counts, stream.getvalue()
+
+
+_DISC_RAN: set[tuple[str, int]] = set()
+_DISC_ACTIVE = False
+
+
+def _stop_discovery_trace() -> None:
+    global _DISC_ACTIVE
+    if not _DISC_ACTIVE:
+        return
+    _DISC_ACTIVE = False
+    tool = sys.monitoring.COVERAGE_ID
+    sys.monitoring.set_events(tool, 0)
+    sys.monitoring.free_tool_id(tool)
+    if _DISC_RAN:
+        with tempfile.NamedTemporaryFile(dir=COUNTS, delete=False) as fh:
+            pickle.dump(_DISC_RAN, fh)
+
+
+class Parallel:
+    """Parallel unittest runner executing each test in a fresh worker process."""
+
+    def __init__(self, failfast, **options):
+        self.failfast = failfast
+        self.options = options
+
+    def run(self, suite):
+        _stop_discovery_trace()
+        tests, failed, start = list(flat(suite)), [], time.perf_counter()
+        n, tally = len(tests), collections.Counter()
+        verbosity = self.options["verbosity"]
+        with concurrent.futures.ProcessPoolExecutor(WORKERS, max_tasks_per_child=1) as pool:
+            runs = {pool.submit(one, test, self.options): test for test in tests}
+            for run in concurrent.futures.as_completed(runs):
+                passed, counts, output = run.result()
+                tally.update(counts)
+                mark, word, _ = next(
+                    (OUTCOMES[k] for k, c in counts.items() if c), (".", "ok", "")
+                )
+                if verbosity > 1:
+                    print(runs[run], "...", word)
+                elif verbosity:
+                    print(mark, end="", flush=True)
+                if not passed:
+                    failed.append(output)
+                    if self.failfast:
+                        pool.shutdown(cancel_futures=True)
+                        break
+        print("", *failed, "-" * 70, sep="\n")
+        took = time.perf_counter() - start
+        print(f"Ran {n} test{'s' * (n != 1)} in {took:.3f}s on {WORKERS} workers")
+        notes = ", ".join(f"{OUTCOMES[k][2]}={tally[k]}" for k in OUTCOMES if tally[k])
+        status = "FAILED" if failed else "OK"
+        print(f"\n{status} ({notes})" if notes else f"\n{status}")
+        return not failed
+
+
+if __name__ == "__main__":
+    if os.path.exists(OUT):
+        shutil.rmtree(OUT)
+    os.makedirs(COUNTS)
+    os.chdir(ROOT)
+    os.environ["TOKBURN"] = os.path.join(HERE, "traced-tokburn")
+    sys.path.insert(0, ROOT)
+
+    # Trace imports executed during test discovery (before worker processes fork).
+    disc_tool = sys.monitoring.COVERAGE_ID
+
+    def _on_disc_line(code, lineno):
+        if code.co_filename.startswith(PACKAGE):
+            _DISC_RAN.add((code.co_filename, lineno))
+        return sys.monitoring.DISABLE
+
+    sys.monitoring.use_tool_id(disc_tool, "tokburn-discover")
+    sys.monitoring.register_callback(disc_tool, sys.monitoring.events.LINE, _on_disc_line)
+    sys.monitoring.set_events(disc_tool, sys.monitoring.events.LINE)
+    _DISC_ACTIVE = True
+    try:
+        passed = unittest.main(
+            module=None,
+            argv=[sys.argv[0], "discover", "-s", "tests", *sys.argv[1:]],
+            testRunner=Parallel,
+            exit=False,
+        ).result
+    finally:
+        _stop_discovery_trace()
+
+    counts: dict[tuple[str, int], int] = {}
+    for path in glob.glob(os.path.join(COUNTS, "*")):
+        with open(path, "rb") as fh:
+            for key in pickle.load(fh):
+                counts[key] = counts.get(key, 0) + 1
+    trace.CoverageResults(counts).write_results(coverdir=OUT)
+
+    lines, ran_count, gaps = 0, 0, []
+    for path in sorted(glob.glob("tokburn/**/*.py", root_dir=ROOT, recursive=True)):
+        cover = os.path.join(OUT, path.removesuffix(".py").replace("/", ".") + ".cover")
+        if not os.path.exists(cover):
+            gaps.append(f"{path}: never run")
+            continue
+        with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+            source = fh.read().splitlines()
+        executable, lost = missed(cover, source)
+        lines += len(executable)
+        ran_count += len(executable) - len(lost)
+        gaps += [f"{path}:{ln}: {source[ln - 1].strip()}" for ln in lost]
+    if gaps and passed:
+        print(*gaps, sep="\n")
+    print(
+        f"{ran_count} of {lines} lines of tokburn/ run, {100 * ran_count / lines:.1f}%"
+        if lines
+        else "tokburn/ never run"
+    )
+    sys.exit(0 if passed and not gaps else 1)
